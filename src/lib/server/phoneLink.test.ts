@@ -66,10 +66,11 @@ const CFG = { v: 1 as const, relayUrl: 'https://relay.test', macKey: 'm'.repeat(
 const E2E = randomBytes(32).toString('base64url')
 const CFG2 = { ...CFG, v: 2 as const, e2eKey: E2E }
 
-/** What went out, a sealed frame read as the phone opens it (its sealing has its own tests). */
+/** A frame as the phone opens it: a sealed one's `box` read into it (its sealing has its own tests). */
+const read = (f: Record<string, unknown>) => (typeof f.box === 'string' ? { ...f, ...(openSealed(e2eKeyOf(E2E)!, 'm2p', f.box) as Record<string, unknown>) } : f)
+/** What went out, each frame read as the phone opens it. */
 const fakeSocket = () => {
   const sent: Record<string, unknown>[] = []
-  const read = (f: Record<string, unknown>) => (typeof f.box === 'string' ? { ...f, ...(openSealed(e2eKeyOf(E2E)!, 'm2p', f.box) as Record<string, unknown>) } : f)
   return { sent, sock: { readyState: 1, send: (s: string) => void sent.push(read(JSON.parse(s))) } }
 }
 // Like a real desk: a paste shows in the box, the Enter clears it.
@@ -805,12 +806,12 @@ describe('a socket that stays OPEN but delivers nothing (Wi-Fi change, NAT drop,
         readyState: 1,
         send: (x: string) => {
           if (!alive()) return // into the void: the OS buffer took it, nothing arrives
-          const f = JSON.parse(x)
+          const f = read(JSON.parse(x))
           if (f.type !== 'event') return // acks / project lists are not stored
           const cur = asCursor(f.cur)
           if (cur && alreadyStored(last, cur)) return
           if (cur) last = cur
-          stored.push(f.text)
+          stored.push(String(f.text))
         },
       }),
     }
@@ -985,7 +986,8 @@ describe('a socket that stays OPEN but delivers nothing (Wi-Fi change, NAT drop,
     h.file = join(dir, 's10.jsonl')
     writeFileSync(h.file, '')
     const relay = fakeRelay()
-    const before = __testLinkState(CFG, relay.socket(() => true))
+    // Sealed: startPhoneLink below boots only a v2 pairing after LEGACY_V1_UNTIL.
+    const before = __testLinkState(CFG2, relay.socket(() => true))
     await handleRelayFrame(before, relay.resume())
     await pumpTranscript(before)
     appendFileSync(h.file, asst([{ type: 'text', text: '前' }]) + '\n')
@@ -1550,7 +1552,8 @@ describe('waking the phone with a Push to Talk push', () => {
     await new Promise((r) => wss.once('listening', r))
     const relayUrl = `http://127.0.0.1:${(wss.address() as AddressInfo).port}`
     try {
-      writeFileSync(cfgFile(), JSON.stringify({ ...CFG, relayUrl, push: T1 }), { mode: 0o600 })
+      // Sealed: the only pairing startPhoneLink boots after LEGACY_V1_UNTIL (push-ready is not sealed).
+      writeFileSync(cfgFile(), JSON.stringify({ ...CFG2, relayUrl, push: T1 }), { mode: 0o600 })
       rmSync(join(openGroundHome(), 'phone-push-key.json'), { force: true })
       expect(await startPhoneLink()).toBe(true)
       await vi.waitFor(() => expect(frames.find((f) => f.type === 'push-ready')).toEqual({ type: 'push-ready', on: false }))

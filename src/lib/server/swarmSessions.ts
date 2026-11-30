@@ -192,6 +192,16 @@ export const recordSwarmSession = async (
   })
 }
 
+/** The saved ChatGPT conversation is not resumed (an unfinished call, or a history
+ *  the connected account cannot read). The president waits on it; the commander's
+ *  launch catches it and opens fresh (swarmManager.launchNewDesk, R-B3). */
+export class ChatGptHeldConversationError extends Error {
+  constructor(readonly sessionId: string) {
+    super('The saved ChatGPT conversation has uncertain actions or invalid history. Inspect recovery before starting another actor.')
+    this.name = 'ChatGptHeldConversationError'
+  }
+}
+
 /** Drop `role`'s record — but ONLY if it still names `sessionId`. The
  *  compare-and-delete matters more than the delete: by the time a caller learns
  *  its session was worthless, a LATER launch may already have recorded a good
@@ -450,9 +460,7 @@ export const resolveSwarmSession = async (
   // predicate was rewritten to stop. Bounded risk beats permanent loss.
   await (deps.awaitRelease ?? defaultAwaitRelease)(rec.sessionId)
   const recovery = deps.provider === 'chatgpt' ? await chatGptConversationRecovery(rec.sessionId) : null
-  if (recovery === 'uncertain' || recovery === 'invalid') {
-    throw new Error('The saved ChatGPT conversation has uncertain actions or invalid history. Inspect recovery before starting another actor.')
-  }
+  if (recovery === 'uncertain' || recovery === 'invalid') throw new ChatGptHeldConversationError(rec.sessionId)
   const resumable = recovery !== null ? recovery === 'resumable' : await isSessionResumable(projectPath, rec.sessionId)
   if (!resumable) return fresh('missing')
   if (deps.provider !== 'chatgpt') await assertSwarmNativeConversationSettled(projectPath, rec.sessionId)

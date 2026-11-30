@@ -19,6 +19,7 @@ import { projectPanel as panelMessages } from '../../i18n/messages/projectPanel'
 import { board as boardMessages } from '../../i18n/messages/board'
 import { settings as settingsMessages } from '../../i18n/messages/settings'
 import { toolbar as toolbarMessages } from '../../i18n/messages/toolbar'
+import { stat } from 'node:fs/promises'
 import type { Escalation } from '../types'
 import type { PromptLang } from './promptLang'
 
@@ -37,8 +38,9 @@ export const OWNER_REVIEW_WHERE = `エージェントチームのバーの「${p
  *  by the boot resume (`ownerOnly`, through isOwnerReviewHold) — keep it one constant. */
 export const OWNER_REVIEW_HOLD_HINT = `${OWNER_REVIEW_WHERE}に答えると再開します`
 
-/** The same, for a held ChatGPT desk conversation: it raises no question in the
- *  bar (its unfinished call or broken history is not a receipt), so its door is
+/** The same, for the president's held ChatGPT conversation (a worker's or the
+ *  commander's gets an inbox question, chatGptHeldOperation): it raises no question
+ *  in the bar (its unfinished call or broken history is not a receipt), so its door is
  *  the Settings recovery panel, named by that screen's own labels (review R2 S-4)
  *  — used only while that panel can list it (chatGptHoldHint). */
 export const CHATGPT_REVIEW_HOLD_HINT =
@@ -53,9 +55,12 @@ export const CHATGPT_REVIEW_HOLD_HINT =
 export const CHATGPT_SIGN_IN_HOLD_HINT =
   `${APP_SIGN_IN_WHERE.ja}からサインインした状態で、その会話を始めた ChatGPT のアカウントで「${settingsMessages.ja['settings.chatgpt.connect']}」し、${settingsMessages.ja['settings.lockdown.heading']}をオフにすると、自動で再開するか、設定 › ${settingsMessages.ja['settings.advanced']} › ChatGPT › ${settingsMessages.ja['settings.recovery.title']}に確かめる項目が出ます`
 
-/** A saved ChatGPT history that cannot be read at all: no screen clears it, so the
- *  words promise no door (review R3-ui S1). */
-export const CHATGPT_UNREADABLE_HOLD_HINT = '保存された ChatGPT の会話履歴を読み取れないため、自動では再開しません'
+/** A saved ChatGPT history that cannot be read at all. Until 2026-11-29 no screen
+ *  cleared it and the words promised no door (review R3-ui S1); the owner decided
+ *  it gets the inbox question like any held conversation (savedSwarmRuntimeHold
+ *  asks it): answered, the damaged history is kept but no longer used, and the
+ *  president opens in a new conversation. */
+export const CHATGPT_UNREADABLE_HOLD_HINT = `保存された ChatGPT の会話履歴を読み取れません。${OWNER_REVIEW_WHERE}に答えると、新しい会話で開きます`
 
 /** Which of the three ChatGPT words fits a held conversation. `panelShows`: the
  *  panel's own conditions besides the account (app sign-in, live connection, work
@@ -89,6 +94,10 @@ export interface HeldOperation {
   at: string
   /** The call's own `description` input, as the model wrote it (raw). */
   description?: string
+  /** The saved history could not be read at all: what it last did is unknown, so
+   *  the question says that instead of naming an operation (owner decision
+   *  2026-11-29 — a damaged ChatGPT history gets the same question and answer). */
+  unreadable?: true
   seat: HeldSeat
 }
 
@@ -133,6 +142,24 @@ export const savedWorkHolds = async (projectPath: string, opts: { anyOwner?: boo
  *  the same id the Settings recovery panel uses. */
 export const nativeHeldOperation = (sessionId: string, tool: { name: string; at?: string; description?: string } | undefined, seat: HeldSeat): HeldOperation =>
   ({ id: `native-${sessionId}`, sessionId, tool: tool?.name ?? 'tool', at: tool?.at ?? '', ...(tool?.description ? { description: tool.description } : {}), seat })
+
+/** A saved ChatGPT conversation the launch refuses (chatGptConversationRecovery:
+ *  'uncertain' — its history ends in a tool call with no recorded result — or
+ *  'invalid' — it cannot be read under the connected account), as one held
+ *  operation keyed by its own session id (`chatgpt-…`; answerHeldOperation reads
+ *  the prefix). Names its first unfinished call and when the history was last
+ *  written; a history it cannot read names "an operation with a tool" at an
+ *  unknown time. undefined when nothing holds it. */
+export const chatGptHeldOperation = async (sessionId: string, seat: HeldSeat): Promise<HeldOperation | undefined> => {
+  if (!sessionId.startsWith('chatgpt-')) return undefined
+  const { chatGptConversationRecovery, chatGptUnfinishedCalls, chatGptConversationFile, chatGptHistoryAccount } = await import('./chatgptResponses')
+  const recovery = await chatGptConversationRecovery(sessionId)
+  if (recovery !== 'uncertain' && recovery !== 'invalid') return undefined
+  const [call] = await chatGptUnfinishedCalls(sessionId)
+  const at = await Promise.resolve().then(() => stat(chatGptConversationFile(sessionId))).then((s) => s.mtime.toISOString(), () => '')
+  const unreadable = (await chatGptHistoryAccount(sessionId)) === 'unreadable'
+  return { id: sessionId, sessionId, tool: call?.tool ?? 'tool', at, ...(unreadable ? { unreadable } : {}), seat }
+}
 
 /** Who each saved conversation in the project belongs to, from what is on disk:
  *  the desk records (commander, president) and the worker roster. Display only —
@@ -231,12 +258,15 @@ export const unconfirmedOperationQuestion = (op: HeldOperation, cause?: HoldCaus
   const who = seatWords(op.seat, lang), when = whenWords(op.at, lang), what = whatWords(op, lang)
   const twoWay = op.seat.role === 'worker' && !!op.seat.taskId
   const supply = op.seat.role === 'supply'
+  const lost = op.unreadable === true
   if (lang === 'en') {
-    const stopped = `${who} started ${what} at ${when}, and it stopped without anyone knowing whether it finished.`
+    const stopped = lost ? `${who}'s saved conversation is damaged and cannot be read. What it last did, and whether that finished, is unknown.`
+      : `${who} started ${what} at ${when}, and it stopped without anyone knowing whether it finished.`
     const rest = op.sessionId ? 'Everything else keeps going.' : 'Until you answer, no new work starts in this project.'
     const never = 'the app never runs the operation with the unknown result again by itself.'
-    const context = (cause ? `${capital(cause.en)}. ` : '') + `All that is recorded is that ${what} began. Whether it finished or stopped partway is unknown.`
-    const head = `${capital(who)} started ${what} at ${when} and its result could not be confirmed.`
+    const context = (cause ? `${capital(cause.en)}. ` : '') + (lost ? 'The record is damaged, so what that conversation did cannot be checked from it. It is kept, not deleted.'
+      : `All that is recorded is that ${what} began. Whether it finished or stopped partway is unknown.`)
+    const head = lost ? `${capital(who)}'s saved conversation cannot be read.` : `${capital(who)} started ${what} at ${when} and its result could not be confirmed.`
     return twoWay
       ? {
           question: `${head} A: carry on from the work so far / B: start over`,
@@ -258,13 +288,16 @@ export const unconfirmedOperationQuestion = (op: HeldOperation, cause?: HoldCaus
           context,
         }
   }
-  const stopped = `${who}が${when}に始めた${what}が、終わったかどうか分からないまま止まっています。`
+  const stopped = lost ? `${who}の保存された会話の記録が壊れていて読み取れません。最後に何をしていたか、それが終わったかどうかは分かりません。`
+    : `${who}が${when}に始めた${what}が、終わったかどうか分からないまま止まっています。`
   const rest = op.sessionId ? 'ほかの作業は止まらずに続いています。' : '答えるまで、このプロジェクトでは新しい作業を始めません。'
   const never = '結果の分からない操作を、アプリが自動でもう一度実行することはありません。'
-  const context = (cause ? `${cause.ja}。` : '') + `記録にあるのは、${what}を始めたことだけです。終わったのか、途中で止まったのかは分かりません。`
+  const context = (cause ? `${cause.ja}。` : '') + (lost ? '記録が壊れているため、その会話が何をしたかは記録からは確かめられません。記録は消さずに残してあります。'
+    : `記録にあるのは、${what}を始めたことだけです。終わったのか、途中で止まったのかは分かりません。`)
+  const head = lost ? `${who}の保存された会話を読み取れません。` : `${who}が${when}に始めた${what}の結果が確かめられていません。`
   if (twoWay) {
     return {
-      question: `${who}が${when}に始めた${what}の結果が確かめられていません。A: これまでの作業を引き継いで続ける / B: 初めからやり直す`,
+      question: `${head}A: これまでの作業を引き継いで続ける / B: 初めからやり直す`,
       plainQuestion: [
         `決めていただきたいこと: ${stopped}この作業の続け方を選んでください。`,
         'A「引き継いで続ける」: 新しい会話が、これまでの作業(保存済みの変更)を引き継ぎ、いまの状態を確かめてから続けます。',
@@ -276,7 +309,7 @@ export const unconfirmedOperationQuestion = (op: HeldOperation, cause?: HoldCaus
   }
   const after = supply ? '社長は新しい会話で再開します' : '次は新しい会話で始めます'
   return {
-    question: `${who}が${when}に始めた${what}の結果が確かめられていません。A: 確認した(止まった会話は使わず、新しい会話で続ける)`,
+    question: `${head}A: 確認した(止まった会話は使わず、新しい会話で続ける)`,
     plainQuestion: [
       `決めていただきたいこと: ${stopped}必要なら、その操作が何をしたかを確かめてから答えてください。`,
       `A「確認した」: 止まった会話はもう使わず、${after}。`,
@@ -403,7 +436,15 @@ export const answerHeldOperation = async (
   const scope = await projectUUIDFromPath(record.projectPath)
   const { isAgentConversationOccupied, isRecordedRuntimeHandleOccupied } = await import('./liveDesks')
   try {
-    if (id.startsWith('native-')) {
+    if (id.startsWith('chatgpt-')) {
+      if (isAgentConversationOccupied(id)) throw refuse('running', lang)
+      // The review the Settings panel writes, on each unfinished call, so the panel
+      // stops listing it. Best-effort: a history this account cannot write to (another
+      // account's, unreadable) is never resumed anyway — the worker's card goes on in a
+      // new conversation, and the commander already opens a new one (R-B3).
+      const { chatGptUnfinishedCalls, reviewChatGptUncertainAction } = await import('./chatgptResponses')
+      for (const call of await chatGptUnfinishedCalls(id)) await reviewChatGptUncertainAction(id, call.callId, note, record.id).catch(() => {})
+    } else if (id.startsWith('native-')) {
       const sessionId = id.slice('native-'.length)
       if (isAgentConversationOccupied(sessionId)) throw refuse('running', lang) // as the Settings route refuses (409)
       const { reviewNativeConversationRecovery, nativeReviewerKey } = await import('./swarmNativeRecovery')
@@ -452,11 +493,15 @@ export const answerHeldOperation = async (
     // does not ask again (review A S3). The president's own native hold keeps its
     // pointer: its next open reads this review and opens fresh, told what stopped
     // and what the owner said (swarmSupply).
+    // A conversation-keyed hold (native transcript, ChatGPT history) is the desk's own.
+    // A ChatGPT president has no review marker to open fresh from, so its pointer goes
+    // too (owner decision 2026-11-29); only the pointer that names this conversation does.
     const native = id.startsWith('native-')
+    const own = native ? id.slice('native-'.length) : id.startsWith('chatgpt-') ? id : undefined
     const { readConversationReceipt } = await import('./conversationReceipts')
     const { receiptSession } = await import('./runtimeActionReceipts')
-    const receipt = native ? undefined : await readConversationReceipt(scope, id).catch(() => undefined)
-    const session = native ? id.slice('native-'.length) : receipt && receiptSession(receipt)
+    const receipt = own ? undefined : await readConversationReceipt(scope, id).catch(() => undefined)
+    const session = own ?? (receipt && receiptSession(receipt))
     const roles: ('supply' | 'manager')[] = native ? ['manager'] : ['supply', 'manager']
     const forget = deps?.forgetDesk ?? (async (projectPath: string, sessionId: string, desks: ('supply' | 'manager')[]) => {
       const { forgetSwarmSessionIf } = await import('./swarmSessions')

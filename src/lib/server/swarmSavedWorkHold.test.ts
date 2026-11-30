@@ -29,7 +29,8 @@
 //     stop that had to cut one off anyway is recorded and named in the question.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { mkdir, rm } from 'fs/promises'
+import { mkdir, rm, writeFile } from 'fs/promises'
+import { join } from 'path'
 import { NativeUnfinishedToolsError } from './swarmNativeTranscript'
 import {
   runDispatchPass,
@@ -59,7 +60,7 @@ import { quotaRefusalKindOfText, refusalClosesEveryModel } from './swarmRateLimi
 import { SUPPLY_NOTICE_MAX, sanitizeSupplyNotice } from './supplyNotice'
 import { __resetQuotaForTest, flushQuotaPersist, isTierCooling, MODEL_TIER_LADDER } from './swarmQuota'
 import { initOverseerRuntime } from './swarmOverseer'
-import { escalationsFile, swarmNotificationsFile } from './paths'
+import { escalationsFile, openGroundHome, swarmNotificationsFile } from './paths'
 import type { OrchestratorWorker, ProjectTask, SpawnSwarmWorkerResponse, SwarmFatalNotification } from '../types'
 
 vi.setConfig({ testTimeout: 60_000 })
@@ -552,6 +553,47 @@ describe('a card parked at boot for a held conversation is never left without it
   })
 })
 
+// R-B3 for ChatGPT (2026-11-29). A ChatGPT worker's saved history that ends in a
+// call with no result (or that this account cannot read) was resumed by nobody —
+// but the boot check held the whole engine on it. Now the engine runs, so the
+// card must not slip to crash reclaim: the proof refuses such a history too, and a
+// declined proof hands the card to a fresh worker that redoes the unknown work
+// before the owner answered. The card waits in blocked with its ONE question.
+describe('a held ChatGPT worker conversation at boot parks its card instead of handing it on', () => {
+  let langBefore: 'en' | 'ja' | undefined
+  beforeEach(async () => { langBefore = (await getSettings()).language; await setSettings({ language: 'ja' }) })
+  afterEach(async () => { await setSettings({ language: langBefore }) })
+  const SID = 'chatgpt-33333333-3333-4333-8333-333333333333'
+
+  it('the card waits in blocked with one question naming the call, and no worker takes it — at adoption or on the next pass', async () => {
+    const dir = join(openGroundHome(), 'chatgpt', 'conversations')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, `${SID}.json`), JSON.stringify({ version: 1, accountKey: 'acct-1', input: [
+      { role: 'user', content: 'run the tests' },
+      { type: 'function_call', namespace: 'openground', name: 'Bash', call_id: 'call_1', arguments: '{"command":"npm test"}' },
+    ] }))
+    const engine = newEngine()
+    const columns: Record<string, string> = { w1: 'doing' }
+    const recoverCard = vi.fn(async (_p: string, id: string, to: 'todo' | 'blocked') => { columns[id] = to; return true })
+    const spawnWorker = vi.fn(async () => sdkSpawn('w1'))
+    // heldConversation is the production default (stubDeps spreads defaultDeps()).
+    const deps = stubDeps({ fetchTasks: async () => [card('w1', columns.w1)], recoverCard, spawnWorker })
+    // The real proof reads such a history as not resumable.
+    await adoptResumeCandidates(engine, { resumeCandidates: [{ branch: 'swarm/w1', tier: 'fable', spawnAt: T0 - 60_000, workedMs: 0, reworkCount: 0,
+      sessionId: SID, taskId: 'w1', worktree: '/central/wt/w1' }], ready: [], vanished: [], cardGone: [] } as never, deps, async () => false, T0)
+    expect(columns.w1).toBe('blocked')
+    const open = await openHoldQuestions()
+    expect(open).toMatchObject([{ receiptKey: `hold:${SID}`, taskId: 'w1' }])
+    expect(open[0].plainQuestion).toContain('「card w1」のワーカー')
+    expect(open[0].plainQuestion).toContain('コマンドの実行')
+    await runDispatchPass(engine, deps, T0 + 3000)
+    await runDispatchPass(engine, deps, T0 + 6000)
+    expect(spawnWorker).not.toHaveBeenCalled()
+    expect(columns.w1).toBe('blocked')
+    expect(await openHoldQuestions()).toHaveLength(1)
+  })
+})
+
 // Review A N4 (2026-11-28): hold questions were Japanese whatever Settings.language
 // said. They follow it now — Japanese by default (the coordinator's decision for
 // these questions: they were Japanese-only), English when the owner chose English —
@@ -599,6 +641,25 @@ describe('a held operation\'s question follows Settings.language', () => {
     expect(CHATGPT_SIGN_IN_HOLD_HINT).not.toContain(CHATGPT_REVIEW_HOLD_HINT)
     // each is a hold only the owner clears: no "launch it by hand", retried on the owner's timer
     for (const hint of [CHATGPT_REVIEW_HOLD_HINT, CHATGPT_SIGN_IN_HOLD_HINT, CHATGPT_UNREADABLE_HOLD_HINT]) expect(isOwnerReviewHold(`x(${hint})`)).toBe(true)
+  })
+  // Owner decision 2026-11-29: a history nothing can read gets the same question —
+  // but it must not claim an operation "started" at some time: nothing about what the
+  // conversation last did is known. It says the record is damaged and kept.
+  it('a conversation whose record cannot be read is described as that, in both languages, for a desk and for a worker', () => {
+    const lost: HeldOperation = { id: 'chatgpt-x', sessionId: 'chatgpt-x', tool: 'tool', at: '', unreadable: true, seat: { role: 'supply' } }
+    const ja = unconfirmedOperationQuestion(lost, undefined, 'ja'), en = unconfirmedOperationQuestion(lost, undefined, 'en')
+    expect(ja.plainQuestion).toContain('社長の保存された会話の記録が壊れていて読み取れません')
+    expect(`${ja.question}${ja.plainQuestion}`).not.toMatch(/始めた|道具を使った操作/)
+    expect(ja.question).toContain('A: 確認した')
+    expect(ja.plainQuestion).toContain('答えるまで、社長の席は開きません')
+    expect(ja.context).toContain('消さずに残して')
+    expect(en.plainQuestion).toContain("The president's saved conversation is damaged and cannot be read")
+    expect(`${en.question}${en.plainQuestion}`).not.toMatch(/started|an operation with a tool/)
+    expect(en.context).toContain('not deleted')
+    expect(en.plainQuestion).not.toMatch(JAPANESE)
+    const worker = unconfirmedOperationQuestion({ ...lost, seat: { role: 'worker', taskId: 'w1', title: 'card w1' } }, undefined, 'ja')
+    expect(worker.question).toContain('「card w1」のワーカーの保存された会話を読み取れません。A:')
+    expect(worker.question).toContain('B: 初めからやり直す')
   })
   it('the refusal reasons exist in both languages', () => {
     for (const kind of ['unread', 'unreadA', 'onlyA', 'failed', 'signIn', 'running', 'closed'] as const) {

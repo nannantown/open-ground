@@ -18,6 +18,13 @@ const mocks = vi.hoisted(() => ({
   askAboutHeldOperation: vi.fn(async () => ({ deduped: false })),
   /** The owner already answered this native hold (the review marker exists). */
   nativeReviewed: vi.fn(async (_projectId: string, _cwd: string, _sid: string): Promise<{ note: string } | undefined> => undefined),
+  /** The swarm runs on ChatGPT (Settings.swarmProvider = 'chatgpt'). */
+  chatgpt: { on: false },
+}))
+vi.mock('./chatgptRuntime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./chatgptRuntime')>()),
+  selectedRuntime: async () => (mocks.chatgpt.on ? 'chatgpt' : 'claude'),
+  chatGptLaunchConfig: async () => ({ model: 'gpt-test' }),
 }))
 vi.mock('./swarmNativeRecovery', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./swarmNativeRecovery')>()),
@@ -47,7 +54,8 @@ vi.mock('./terminal', () => ({
   getTerminalScreen: vi.fn(() => null),
   isTerminalProcessAlive: vi.fn(() => true),
 }))
-vi.mock('./swarmSessions', () => ({
+vi.mock('./swarmSessions', async (importOriginal) => ({
+  ChatGptHeldConversationError: (await importOriginal<typeof import('./swarmSessions')>()).ChatGptHeldConversationError,
   resolveSwarmSession: mocks.resolveSwarmSession,
   recordSwarmSession: mocks.recordSwarmSession,
   forgetSwarmSessionIf: vi.fn(async () => false),
@@ -78,6 +86,10 @@ vi.mock('./swarmLaunch', async (importOriginal) => ({
 import { spawnSwarmManager, MANAGER_RESUME_INJECTION, MANAGER_INJECTION } from './swarmManager'
 import { NativeUnfinishedToolsError } from './swarmNativeTranscript'
 import { sdkManagerLaunchPlan } from './swarmManagerSdk'
+import { ChatGptHeldConversationError } from './swarmSessions'
+import { openGroundHome } from './paths'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 
 const PROJ = '/repo/alpha'
 type Launched = { agentSessionId: string; options: { resume?: string }; initialPrompt?: string }
@@ -89,6 +101,7 @@ beforeEach(() => {
   mocks.resolveSwarmSession.mockResolvedValue({ agentSessionId: 'old-sid', resume: true })
   mocks.deskCapSetting.value = undefined
   mocks.savedWorkHolds.mockResolvedValue([])
+  mocks.chatgpt.on = false
 })
 
 // R-B3 (docs/AUTONOMY-SPEC.md, owner decision 2026-11-28): a held commander
@@ -140,6 +153,29 @@ describe('a held commander conversation opens fresh, told what stopped', () => {
     expect(res.resumed).toBe(false)
     expect(o.initialPrompt).toContain('Check the release notes')
     expect(mocks.askAboutHeldOperation).toHaveBeenCalledWith(PROJ, expect.objectContaining({ id: 'native-old-sid', seat: { role: 'manager' } }))
+  })
+
+  // R-B3 for ChatGPT (2026-11-29): the commander's saved ChatGPT history that the
+  // launch refuses (a call with no result, or a history this account cannot read)
+  // threw the launch, so the commander never came up. Now: fresh, told what stopped.
+  it('a saved ChatGPT conversation the launch refuses ⇒ a fresh desk told what stopped, and the owner is asked', async () => {
+    mocks.chatgpt.on = true
+    const held = 'chatgpt-44444444-4444-4444-8444-444444444444'
+    const dir = join(openGroundHome(), 'chatgpt', 'conversations')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, `${held}.json`), JSON.stringify({ version: 1, accountKey: 'acct-1', input: [
+      { type: 'function_call', namespace: 'openground', name: 'Bash', call_id: 'call_1', arguments: '{"command":"git merge"}' },
+    ] }))
+    mocks.resolveSwarmSession.mockRejectedValue(new ChatGptHeldConversationError(held))
+    const res = await spawnSwarmManager({ projectPath: PROJ })
+    const o = launched()
+    expect(o.agentSessionId).not.toBe(held)
+    expect(o.agentSessionId).toMatch(/^chatgpt-/)
+    expect(res.resumed).toBe(false)
+    expect(o.initialPrompt).toContain('NEW conversation')
+    expect(o.initialPrompt).toContain('Bash')
+    expect(o.initialPrompt).not.toContain('git merge') // never the call's arguments
+    expect(mocks.askAboutHeldOperation).toHaveBeenCalledWith(PROJ, expect.objectContaining({ id: held, sessionId: held, tool: 'Bash', seat: { role: 'manager' } }))
   })
 
   it('a hold on ANOTHER conversation does not stop the commander resuming its own', async () => {

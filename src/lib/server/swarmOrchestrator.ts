@@ -250,7 +250,7 @@ import type {
   TaskTier,
 } from '../types'
 import { createSwarmFatalNotification, createSwarmInfoNotification } from './swarmNotifications'
-import { APP_SIGN_IN_WHERE, OWNER_REVIEW_HOLD_HINT, isOwnerReviewHold, askAboutHeldOperation, type HoldCause, automationStartNotice, commanderFailureWords, dispatchFailureNotice, holdKey, nativeHeldOperation, openHoldQuestions, ownerUnconfirmedNotice, savedWorkHolds, toolDenialNotice, withdrawHoldQuestion, type HeldOperation, type HeldSeat } from './savedWorkHold'
+import { APP_SIGN_IN_WHERE, OWNER_REVIEW_HOLD_HINT, isOwnerReviewHold, askAboutHeldOperation, type HoldCause, automationStartNotice, chatGptHeldOperation, commanderFailureWords, dispatchFailureNotice, holdKey, nativeHeldOperation, openHoldQuestions, ownerUnconfirmedNotice, savedWorkHolds, toolDenialNotice, withdrawHoldQuestion, type HeldOperation, type HeldSeat } from './savedWorkHold'
 import { isRuntimeActionDenial } from './runtimeActionReceipts'
 import { NativeUnfinishedToolsError } from './swarmNativeTranscript'
 import { hasChatGptAccess } from './chatgptAccess'
@@ -3290,7 +3290,8 @@ export interface OrchestratorDeps {
   savedWorkHold?: (projectPath: string, opts?: { anyOwner?: boolean }) => Promise<HeldOperation[]>
   /** The unconfirmed operation, if any, that holds ONE saved conversation —
    *  asked before a boot resume of it, with every account's records so an
-   *  offline owner-role lookup never reads as "free" (R-B3). Absent ⇒ none. */
+   *  offline owner-role lookup never reads as "free" (R-B3), and a ChatGPT
+   *  history the launch refuses (chatGptHeldOperation). Absent ⇒ none. */
   heldConversation?: (projectPath: string, sessionId: string) => Promise<HeldOperation | undefined>
   /** What the pool knows about an SDK worker's session beyond "alive": why it
    *  ended (the only record of a death at start — the pool forgets it after its
@@ -6220,7 +6221,9 @@ export const defaultDeps = (): OrchestratorDeps & IntegrationDeps & AnomalyDeps 
   spawnWorker: defaultSpawnWorker,
   isAlive: (w) => runtimeOf(w).isAlive(w),
   savedWorkHold: savedWorkHolds,
-  heldConversation: async (projectPath, sessionId) => (await savedWorkHolds(projectPath, { anyOwner: true, sessionId }))[0],
+  // A ChatGPT conversation records no receipts: its saved history is what holds it.
+  heldConversation: async (projectPath, sessionId) =>
+    (await chatGptHeldOperation(sessionId, { role: 'unknown' })) ?? (await savedWorkHolds(projectPath, { anyOwner: true, sessionId }))[0],
   toolDenialStreak: (id) => sdkToolDenialStreak(id, isRuntimeActionDenial),
   sdkWorkerFacts: (id) => {
     const s = getSdkSession(id)
@@ -12130,6 +12133,25 @@ export const adoptResumeCandidates = async (
     // No captured session id ⇒ can't `--resume` (a roster row predating card 3, or a
     // lost id) → leave it to crash reclaim.
     if (!entry.sessionId) continue
+    // A conversation an unconfirmed result holds is never resumed (R-B3): the card
+    // waits in blocked with ONE question, and only the owner's answer moves it on
+    // — to a NEW conversation. Asked BEFORE the proof (2026-11-29): a held ChatGPT
+    // history fails the proof too, and a declined proof hands the card to crash
+    // reclaim — a fresh worker redoing the unknown work before the owner answered.
+    // A lookup that fails resumes nothing either (fail-closed); the card stays
+    // where it is, and the launch guard that cannot
+    // read the record holds the project under its own words (refreshSavedWorkHold).
+    const heldBy = await (deps.heldConversation?.(engine.path, entry.sessionId) ?? Promise.resolve(undefined)).catch(() => null)
+    if (heldBy === null) {
+      logLine(engine, 'warn', `resume declined — could not read whether its conversation is held: ${shorten(titleById.get(entry.taskId) || entry.branch)}`, 'dispatch')
+      continue
+    }
+    if (heldBy) {
+      logLine(engine, 'warn', `resume refused — its conversation has an operation with an unconfirmed result → card waits in blocked for the owner's answer: ${shorten(titleById.get(entry.taskId) || entry.branch)}`, 'dispatch')
+      await deps.recoverCard(engine.path, entry.taskId, 'blocked').catch(() => false)
+      await askOrRetry(engine, { ...heldBy, seat: { role: 'worker', taskId: entry.taskId, ...(titleById.get(entry.taskId) ? { title: titleById.get(entry.taskId) } : {}) } })
+      continue
+    }
     let ok = false
     try {
       ok = await prove(entry.worktree, entry.sessionId)
@@ -12143,22 +12165,6 @@ export const adoptResumeCandidates = async (
         `resume declined (transcript unproven) → reclaim: ${shorten(titleById.get(entry.taskId) || entry.branch)}`,
         'routine',
       )
-      continue
-    }
-    // A conversation an unconfirmed result holds is never resumed (R-B3): the card
-    // waits in blocked with ONE question, and only the owner's answer moves it on
-    // — to a NEW conversation. A lookup that fails resumes nothing either
-    // (fail-closed); the card stays where it is, and the launch guard that cannot
-    // read the record holds the project under its own words (refreshSavedWorkHold).
-    const heldBy = await (deps.heldConversation?.(engine.path, entry.sessionId) ?? Promise.resolve(undefined)).catch(() => null)
-    if (heldBy === null) {
-      logLine(engine, 'warn', `resume declined — could not read whether its conversation is held: ${shorten(titleById.get(entry.taskId) || entry.branch)}`, 'dispatch')
-      continue
-    }
-    if (heldBy) {
-      logLine(engine, 'warn', `resume refused — its conversation has an operation with an unconfirmed result → card waits in blocked for the owner's answer: ${shorten(titleById.get(entry.taskId) || entry.branch)}`, 'dispatch')
-      await deps.recoverCard(engine.path, entry.taskId, 'blocked').catch(() => false)
-      await askOrRetry(engine, { ...heldBy, seat: { role: 'worker', taskId: entry.taskId, ...(titleById.get(entry.taskId) ? { title: titleById.get(entry.taskId) } : {}) } })
       continue
     }
     // RE-READ THE STOP SWITCH after the proof (review 2026-09-24): the proof can

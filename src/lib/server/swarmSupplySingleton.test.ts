@@ -89,7 +89,8 @@ vi.mock('./terminal', () => ({
   killTerminal: mocks.killTerminal,
   isTerminalProcessAlive: mocks.isTerminalProcessAlive,
 }))
-vi.mock('./swarmSessions', () => ({
+vi.mock('./swarmSessions', async (importOriginal) => ({
+  ChatGptHeldConversationError: (await importOriginal<typeof import('./swarmSessions')>()).ChatGptHeldConversationError,
   resolveSwarmSession: mocks.resolveSwarmSession,
   recordSwarmSession: mocks.recordSwarmSession,
 }))
@@ -102,6 +103,10 @@ vi.mock('./swarmLaunch', async (importOriginal) => ({
 import { spawnSwarmSupply, SUPPLY_DESK_LABEL } from './swarmSupply'
 import { NativeUnfinishedToolsError } from './swarmNativeTranscript'
 import { OWNER_REVIEW_WHERE } from './savedWorkHold'
+import { ChatGptHeldConversationError } from './swarmSessions'
+import { openGroundHome } from './paths'
+import { mkdir, writeFile } from 'fs/promises'
+import { join } from 'path'
 import { DESK_SPAWN_LOCK_WAIT_MS } from './deskSpawnLock'
 import type { OwnerDeskTerminal } from './terminal'
 
@@ -196,6 +201,21 @@ describe('spawnSwarmSupply — one supply desk per project', () => {
     }))
     expect(mocks.resolveSwarmModelEffortProbed).not.toHaveBeenCalled()
     expect(mocks.launchClaude).not.toHaveBeenCalled()
+  })
+
+  // Owner decision 2026-11-29: a saved history nothing can read waits for the owner's
+  // ONE answer, whichever door opens the seat — this one threw an English technical
+  // error and asked nobody, so there was no way out at all.
+  it('a ChatGPT president whose saved history cannot be read: the owner is asked in the inbox, and the refusal names it', async () => {
+    mocks.selectedRuntime.mockResolvedValue('chatgpt')
+    const sid = 'chatgpt-00000000-0000-4000-8000-000000000002'
+    const dir = join(openGroundHome(), 'chatgpt', 'conversations')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, `${sid}.json`), '{"version":1, damaged')
+    mocks.resolveSwarmSession.mockRejectedValue(new ChatGptHeldConversationError(sid))
+    await expect(spawnSwarmSupply({ projectPath: PROJ })).rejects.toThrow(OWNER_REVIEW_WHERE)
+    expect(mocks.askAboutHeldOperation).toHaveBeenCalledWith(PROJ, expect.objectContaining({ id: sid, unreadable: true, seat: { role: 'supply' } }))
+    expect(mocks.spawnSdkSession).not.toHaveBeenCalled()
   })
 
   it('preserves an active Claude president and visibly refuses a mismatched provider reuse', async () => {

@@ -12,6 +12,7 @@ import { controlPresidentConversation, reviewNativeConversationRecovery } from '
 import { recordSwarmSession } from './swarmSessions'
 import { patchEngineIntent } from './swarmEnginePersistence'
 import { sessionJsonlPath } from './transcript'
+import { getSettings, setSettings } from './store'
 const h = vi.hoisted(() => ({ launch: vi.fn() }))
 vi.mock('./runtimeOwner', async (original) => ({ ...(await original<typeof import('./runtimeOwner')>()), runtimeOwnerKey: async (expected?: string) => {
   if (expected && expected !== 'synthetic-owner') throw new Error('owner changed')
@@ -123,5 +124,46 @@ describe('president controls bind the current durable conversation', () => {
     await expect(controlPresidentConversation(f.path, { action: 'new-conversation', ...f.context, expectedOwnerKey: 'synthetic-owner' })).rejects.toThrow('Review the previous native')
     expect(h.launch).not.toHaveBeenCalled()
     expect(await receipts.readConversationContext(f.scope)).toEqual(f.context)
+  })
+})
+
+// Owner decision 2026-11-29: a ChatGPT president whose saved history cannot be read
+// had no way out — this button refused it like an unfinished call, though there is
+// nothing to review. Now it opens a fresh president and keeps the damaged history.
+describe('a ChatGPT president whose saved history cannot be read', () => {
+  let provider: 'claude' | 'chatgpt' | undefined
+  beforeEach(async () => { provider = (await getSettings()).swarmProvider; await setSettings({ swarmProvider: 'chatgpt' }) })
+  afterEach(async () => { await setSettings({ swarmProvider: provider }) })
+  const chatgptFixture = async (raw: string) => {
+    const f = await fixture()
+    terminateSdkSession(f.session.id)
+    await vi.waitFor(() => expect(getSdkSession(f.session.id)?.reaped).toBe(true))
+    const sessionId = `chatgpt-${randomUUID()}`
+    const dir = join(openGroundHome(), 'chatgpt', 'conversations')
+    await mkdir(dir, { recursive: true })
+    const file = join(dir, `${sessionId}.json`)
+    await writeFile(file, raw)
+    await recordSwarmSession(f.path, 'supply', sessionId)
+    return { ...f, file, sessionId }
+  }
+  const openHolds = async () => (await (await import('./swarmEscalations')).listEscalations({ status: 'open' })).filter((e) => e.receiptKey.startsWith('hold:'))
+  it('the new-conversation button opens a fresh president; the damaged history stays on disk and its question is withdrawn', async () => {
+    const damaged = '{"version":1, "input": [ damaged'
+    const f = await chatgptFixture(damaged)
+    const holds = await import('./savedWorkHold')
+    await holds.askAboutHeldOperation(f.path, (await holds.chatGptHeldOperation(f.sessionId, { role: 'supply' }))!)
+    expect((await openHolds()).filter((e) => e.receiptKey === `hold:${f.sessionId}`)).toHaveLength(1)
+    h.launch.mockImplementation(async (options: { beforeLaunch?: () => Promise<void> }) => { await options.beforeLaunch?.(); return { terminalId: '' } })
+    await controlPresidentConversation(f.path, { action: 'new-conversation', ...f.context, expectedOwnerKey: 'synthetic-owner' })
+    expect(h.launch).toHaveBeenCalledOnce()
+    expect(h.launch.mock.calls[0][0]).toMatchObject({ fresh: true, cause: 'owner' })
+    expect(await readFile(f.file, 'utf8')).toBe(damaged)
+    expect((await openHolds()).filter((e) => e.receiptKey === `hold:${f.sessionId}`)).toHaveLength(0)
+  })
+  it('a readable history with an unfinished call still needs its review first', async () => {
+    const f = await chatgptFixture(JSON.stringify({ version: 1, accountKey: 'acct-1', input: [
+      { type: 'function_call', namespace: 'openground', name: 'Bash', call_id: 'call_1', arguments: '{}' }] }))
+    await expect(controlPresidentConversation(f.path, { action: 'new-conversation', ...f.context, expectedOwnerKey: 'synthetic-owner' })).rejects.toThrow('Review the saved ChatGPT')
+    expect(h.launch).not.toHaveBeenCalled()
   })
 })

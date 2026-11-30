@@ -34,7 +34,7 @@ import { acceptConversationReceipt, claimConversationReceipt, finishConversation
 // registered project for the receipt journal. Pass-through unless a test sets
 // `held.owner` — every other test here runs on the real modules as before.
 // Claude transcripts are read from a throwaway folder, never the real ~/.claude.
-const held = vi.hoisted(() => ({ owner: '' as string, projects: '' as string, projectId: 'project-held', live: new Set<string>(), signedOut: false }))
+const held = vi.hoisted(() => ({ owner: '' as string, projects: '' as string, projectId: 'project-held', live: new Set<string>(), signedOut: false, chatgptAccount: '' }))
 vi.mock('./runtimeOwner', async (original) => {
   const real = await original<typeof import('./runtimeOwner')>()
   return { ...real, runtimeOwnerKey: async (expected?: string) => {
@@ -47,6 +47,12 @@ vi.mock('./runtimeOwner', async (original) => {
 vi.mock('./chatgptAccess', async (original) => {
   const real = await original<typeof import('./chatgptAccess')>()
   return { ...real, hasChatGptAccess: async () => (held.owner ? true : real.hasChatGptAccess()) }
+})
+// The connected ChatGPT account (a held ChatGPT history's review needs it); the
+// real module (not connected) unless a test sets `held.chatgptAccount`.
+vi.mock('./chatgptAuth', async (original) => {
+  const real = await original<typeof import('./chatgptAuth')>()
+  return { ...real, getChatGptAccountKey: async () => (held.chatgptAccount || real.getChatGptAccountKey()) }
 })
 vi.mock('./projectDataPath', async (original) => {
   const real = await original<typeof import('./projectDataPath')>()
@@ -1338,6 +1344,7 @@ describe('a held operation is one question, and one answer clears it', () => {
     held.owner = ''
     held.live.clear()
     held.signedOut = false
+    held.chatgptAccount = ''
     await rm(held.projects, { recursive: true, force: true })
     held.projects = ''
   })
@@ -1569,6 +1576,101 @@ describe('a held operation is one question, and one answer clears it', () => {
     held.signedOut = false
     expect((await listConversationReceipts(OWNER)).find((r) => r.id === 'tool-held')?.state).toBe('uncertain')
     expect(await openHold()).toHaveLength(1)
+  })
+
+  // R-B3 for ChatGPT (2026-11-29): a held ChatGPT worker or commander conversation is
+  // now a question too (keyed by its own session id). Its answer did not exist: the
+  // id read as a receipt, found none, and every answer was refused — the card stayed
+  // parked for good.
+  describe('a held ChatGPT conversation', () => {
+    const SID = 'chatgpt-55555555-5555-4555-8555-555555555555'
+    const history = async (raw: string) => {
+      const dir = join(home, 'chatgpt', 'conversations')
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, `${SID}.json`), raw)
+    }
+    const unfinished = (accountKey: string) => JSON.stringify({ version: 1, accountKey, input: [
+      { role: 'user', content: 'run the tests' },
+      { type: 'function_call', namespace: 'openground', name: 'Bash', call_id: 'call_1', arguments: '{"command":"npm test"}' },
+    ] })
+    const ask = async (seat: HeldOperation['seat']) => {
+      const holds = await import('./savedWorkHold')
+      const op = await holds.chatGptHeldOperation(SID, seat)
+      await holds.askAboutHeldOperation(project, op!)
+      return (await openHold())[0]
+    }
+
+    it('a worker\'s, answered A: the owner\'s review is written on the call (the Settings panel stops listing it) and the card goes on with its branch', async () => {
+      held.chatgptAccount = 'acct-1'
+      await history(unfinished('acct-1'))
+      const question = await ask({ role: 'worker', taskId: 'card-w1', title: 'card w1' })
+      expect(question).toMatchObject({ receiptKey: `hold:${SID}`, taskId: 'card-w1' })
+      const unpark = vi.fn(async () => true)
+      const { answerHeldOperation } = await import('./savedWorkHold')
+      const { chatGptConversationRecovery } = await import('./chatgptResponses')
+      expect(await chatGptConversationRecovery(SID)).toBe('uncertain')
+      await answerEscalation(question.id, 'A\nThe tests had finished.', { isPathAllowed: async () => true, queueForNextDispatch: async () => {},
+        answerHeld: (record, answer) => answerHeldOperation(record, answer, { unpark }) })
+      expect(await chatGptConversationRecovery(SID)).toBe('resumable')
+      expect(unpark).toHaveBeenCalledWith(project, 'card-w1', { fresh: false })
+      expect(await openHold()).toHaveLength(0)
+    })
+
+    it('a worker\'s history this account cannot review (another account\'s): B still moves the card on, starting over', async () => {
+      held.chatgptAccount = 'acct-now'
+      await history(unfinished('acct-before'))
+      const question = await ask({ role: 'worker', taskId: 'card-w1' })
+      const unpark = vi.fn(async () => true)
+      const { answerHeldOperation } = await import('./savedWorkHold')
+      await answerEscalation(question.id, 'B', { isPathAllowed: async () => true, queueForNextDispatch: async () => {},
+        answerHeld: (record, answer) => answerHeldOperation(record, answer, { unpark }) })
+      expect(unpark).toHaveBeenCalledWith(project, 'card-w1', { fresh: true })
+      expect(await openHold()).toHaveLength(0)
+    })
+
+    it('the commander\'s, answered A: the desk pointer that names that conversation goes', async () => {
+      held.chatgptAccount = 'acct-1'
+      await history(unfinished('acct-1'))
+      const question = await ask({ role: 'manager' })
+      const forgetDesk = vi.fn(async () => undefined)
+      const { answerHeldOperation } = await import('./savedWorkHold')
+      await answerEscalation(question.id, 'A', { isPathAllowed: async () => true, answerHeld: (record, answer) => answerHeldOperation(record, answer, { forgetDesk }) })
+      expect(forgetDesk).toHaveBeenCalledWith(project, SID, ['supply', 'manager'])
+    })
+
+    // Owner decision 2026-11-29: a president's history nothing can read had no way out
+    // (the boot hold, the launch and the new-conversation button all refused it). It
+    // gets the same question; answered, the damaged history stays on disk unused, the
+    // president's pointer goes, and its next open is a new conversation.
+    it('the president\'s history that cannot be read, answered A: kept on disk, the pointer goes, the next open is a new conversation', async () => {
+      const damaged = '{"version":1, "accountKey": "acct-1", "input": [ damaged'
+      await history(damaged)
+      await (await import('../../test/registerProject')).registerTestProject(project) // the desk record lives under the real registry entry
+      const { recordSwarmSession, readSwarmSessions, resolveSwarmSession } = await import('./swarmSessions')
+      await recordSwarmSession(project, 'supply', SID)
+      const question = await ask({ role: 'supply' })
+      expect(question.plainQuestion).toContain('読み取れません')
+      const { answerHeldOperation } = await import('./savedWorkHold')
+      await answerEscalation(question.id, 'A', { isPathAllowed: async () => true, answerHeld: (record, answer) => answerHeldOperation(record, answer) })
+      expect((await readSwarmSessions(project)).chatgpt?.supply).toBeUndefined()
+      expect(await resolveSwarmSession(project, 'supply', { provider: 'chatgpt', isLive: () => false, awaitRelease: async () => {} })).toMatchObject({ resume: false, reason: 'none' })
+      expect(await readFile(join(home, 'chatgpt', 'conversations', `${SID}.json`), 'utf8')).toBe(damaged)
+      expect(await openHold()).toHaveLength(0)
+    })
+
+    it('an answer while that conversation still runs is refused (running); nothing is written', async () => {
+      held.chatgptAccount = 'acct-1'
+      await history(unfinished('acct-1'))
+      const question = await ask({ role: 'worker', taskId: 'card-w1' })
+      held.live.add(SID)
+      const unpark = vi.fn(async () => true)
+      const { answerHeldOperation } = await import('./savedWorkHold')
+      await expect(answerEscalation(question.id, 'A', { isPathAllowed: async () => true, answerHeld: (record, answer) => answerHeldOperation(record, answer, { unpark }) }))
+        .rejects.toThrow(/まだ動いています/)
+      expect(unpark).not.toHaveBeenCalled()
+      expect(await (await import('./chatgptResponses')).chatGptConversationRecovery(SID)).toBe('uncertain')
+      expect(await openHold()).toHaveLength(1)
+    })
   })
 
   it('the default wiring applies the answer (no injected hook)', async () => {

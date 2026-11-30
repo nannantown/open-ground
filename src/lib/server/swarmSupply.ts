@@ -22,7 +22,7 @@ import {
   resolveSwarmRemoteName,
 } from './swarmLaunch'
 import { NoAllowedModelTierError } from './swarmAllowedModels'
-import { resolveSwarmSession, recordSwarmSession } from './swarmSessions'
+import { resolveSwarmSession, recordSwarmSession, ChatGptHeldConversationError } from './swarmSessions'
 import { getExecutionMode, getAllowedModelTiers } from './store'
 import { getPromptLang, languageDirective, type PromptLang } from './promptLang'
 import type { ClaudeEffort } from '../types'
@@ -34,7 +34,7 @@ import { assertSwarmRuntimeAdmission, trackSwarmRuntimeLaunch, type SwarmRuntime
 import { assertAutomaticOperationAllowed } from './automationPolicy'
 import { nativePresidentRecoveryAdmission, nativeReviewerKey, validateNativePresidentRecoveryAdmission, type NativeRecoveryAdmission } from './swarmNativeRecovery'
 import { NativeUnfinishedToolsError } from './swarmNativeTranscript'
-import { OWNER_REVIEW_HOLD_HINT, askAboutHeldOperation, heldOperationOpening, nativeHeldOperation, savedWorkHolds } from './savedWorkHold'
+import { CHATGPT_UNREADABLE_HOLD_HINT, OWNER_REVIEW_HOLD_HINT, askAboutHeldOperation, chatGptHeldOperation, heldOperationOpening, nativeHeldOperation, savedWorkHolds } from './savedWorkHold'
 import { assertClaudeSubscriptionLaunch } from './subscriptionOnly'
 import { runtimeOwnerKey } from './runtimeOwner'
 import { chatGptDeskOptions } from './chatgptLaunch'
@@ -333,7 +333,14 @@ const launchNewSupplyDesk = async (
     assertSwarmRuntimeAdmission(opts.runtimeHandoff)
     const config = await chatGptLaunchConfig('swarm', opts.runtimeHandoff?.profile)
     const session = opts.fresh ? { agentSessionId: `chatgpt-${opts.runtimeHandoff?.operationId ?? randomUUID()}`, resume: false }
-      : await resolveSwarmSession(opts.projectPath, 'supply', { provider: 'chatgpt' })
+      : await resolveSwarmSession(opts.projectPath, 'supply', { provider: 'chatgpt' }).catch(async (e: unknown) => {
+        // A saved history nothing can read waits for the owner's ONE answer in the inbox
+        // (owner decision 2026-11-29), whichever door opened the seat — not only the boot.
+        const op = e instanceof ChatGptHeldConversationError ? await chatGptHeldOperation(e.sessionId, { role: 'supply' }) : undefined
+        if (!op?.unreadable) throw e
+        await askAboutHeldOperation(opts.projectPath, op).catch(() => {})
+        throw new Error(`社長の${CHATGPT_UNREADABLE_HOLD_HINT}`)
+      })
     const handoffTranscript = opts.runtimeHandoff?.publicTranscript ?? (session.resume
       ? await (await import('./chatgptResponses')).chatGptPublicConversation(session.agentSessionId) : undefined)
     const lang = await getPromptLang()

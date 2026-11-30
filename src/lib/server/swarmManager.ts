@@ -11,7 +11,7 @@ import { createChatGptQuery, distillChatGptMessage } from './chatgptQuery'
 import { resolve } from 'path'
 import { resolveSwarmModelEffortProbed } from './swarmLaunch'
 import { NoAllowedModelTierError } from './swarmAllowedModels'
-import { resolveSwarmSession, recordSwarmSession, forgetSwarmSessionIf } from './swarmSessions'
+import { resolveSwarmSession, recordSwarmSession, forgetSwarmSessionIf, ChatGptHeldConversationError } from './swarmSessions'
 import { getPromptLang, languageDirective, type PromptLang } from './promptLang'
 import { markRateLimited, isModelTier, MODEL_TIER_LADDER } from './swarmQuota'
 import { quotaRefusalKindOfText, refusalClosesEveryModel } from './swarmRateLimitText'
@@ -44,7 +44,7 @@ import { sessionContextTokens } from './claudeUsage'
 import { logToEngine } from './engineLogSink'
 import { assertNoUncertainRuntimeActions } from './runtimeActionReceipts'
 import { NativeUnfinishedToolsError } from './swarmNativeTranscript'
-import { askAboutHeldOperation, heldOperationOpening, nativeHeldOperation, savedWorkHolds } from './savedWorkHold'
+import { askAboutHeldOperation, chatGptHeldOperation, heldOperationOpening, nativeHeldOperation, savedWorkHolds } from './savedWorkHold'
 import type { ClaudeEffort } from '../types'
 import { type SpawnSwarmManagerResponse } from '../types'
 
@@ -481,17 +481,24 @@ const launchNewDesk = async (
     try {
       resolved = await resolveSwarmSession(opts.projectPath, 'manager', chatgpt ? { provider: 'chatgpt' } : {})
     } catch (e) {
-      if (!(e instanceof NativeUnfinishedToolsError)) throw e
-      const op = nativeHeldOperation(e.sessionId ?? '', e.tools[0], { role: 'manager' })
-      // The owner still hears of it (R-B4) — once: an answer already given (the
-      // review marker, as the boot path checks it) is not asked for again (review A
-      // S3), and the fresh opening carries what the owner said (review R2).
-      const { nativeConversationRecoveryReview } = await import('./swarmNativeRecovery')
-      const { projectUUIDFromPath } = await import('./projectDataPath')
-      const review = e.sessionId ? await projectUUIDFromPath(opts.projectPath)
-        .then((projectId) => nativeConversationRecoveryReview(projectId, opts.projectPath, e.sessionId!)).catch(() => undefined) : undefined
-      heldNote = heldOperationOpening(op, review?.note)
-      if (!review) await askAboutHeldOperation(opts.projectPath, op).catch(() => {})
+      // The same for a ChatGPT history the launch refuses (2026-11-29): fresh, told
+      // what stopped, and the owner asked once (the inbox dedupes the boot check's ask).
+      if (chatgpt && e instanceof ChatGptHeldConversationError) {
+        const op = await chatGptHeldOperation(e.sessionId, { role: 'manager' })
+        heldNote = heldOperationOpening(op ?? { tool: undefined, at: '' })
+        if (op) await askAboutHeldOperation(opts.projectPath, op).catch(() => {})
+      } else if (e instanceof NativeUnfinishedToolsError) {
+        const op = nativeHeldOperation(e.sessionId ?? '', e.tools[0], { role: 'manager' })
+        // The owner still hears of it (R-B4) — once: an answer already given (the
+        // review marker, as the boot path checks it) is not asked for again (review A
+        // S3), and the fresh opening carries what the owner said (review R2).
+        const { nativeConversationRecoveryReview } = await import('./swarmNativeRecovery')
+        const { projectUUIDFromPath } = await import('./projectDataPath')
+        const review = e.sessionId ? await projectUUIDFromPath(opts.projectPath)
+          .then((projectId) => nativeConversationRecoveryReview(projectId, opts.projectPath, e.sessionId!)).catch(() => undefined) : undefined
+        heldNote = heldOperationOpening(op, review?.note)
+        if (!review) await askAboutHeldOperation(opts.projectPath, op).catch(() => {})
+      } else throw e
     }
     if (resolved.resume) {
       const [held] = await savedWorkHolds(opts.projectPath, { anyOwner: true, sessionId: resolved.agentSessionId })

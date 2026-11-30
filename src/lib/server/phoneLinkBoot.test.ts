@@ -5,6 +5,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { randomBytes } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { WebSocketServer } from 'ws'
@@ -39,7 +40,9 @@ const recordingRelay = async () => {
   const { port } = server.address() as AddressInfo
   writeFileSync(
     join(openGroundHome(), 'phone-link.json'),
-    JSON.stringify({ v: 1, relayUrl: `http://127.0.0.1:${port}`, macKey: 'm'.repeat(43), phoneKey: 'p'.repeat(43) }),
+    // v2 (sealed): the only pairing honoured after LEGACY_V1_UNTIL. An outer frame
+    // keeps its `type`, so the relay below still sees what kind each frame is.
+    JSON.stringify({ v: 2, relayUrl: `http://127.0.0.1:${port}`, macKey: 'm'.repeat(43), phoneKey: 'p'.repeat(43), e2eKey: randomBytes(32).toString('base64url') }),
   )
   process.env.OPENGROUND_PHONE_LINK = '1'
   return seen

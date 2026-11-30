@@ -130,7 +130,10 @@ jobs:
     # Separate job so a fast quality-gate failure doesn't have to wait for the
     # slower e2e bootstrap (npm + playwright browser download + first compile).
     name: e2e (playwright smoke)
-    runs-on: ubuntu-latest
+    # Pinned: ubuntu-latest moved to 26.04 (2026-11), where `playwright install
+    # chromium` refuses ("does not support chromium on ubuntu26.04-x64"). Move to a
+    # newer image once the installed Playwright lists it as supported.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     # Don't run e2e if the cheap checks fail — saves CI minutes and keeps the
     # signal-to-noise high on dependent-fail PRs.

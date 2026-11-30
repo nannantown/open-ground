@@ -420,13 +420,14 @@ the whole boot the same silent way.
   after a recovery review (the `runtimeRecoveryBoot` re-notify, not awaited so
   an AI-switch settle never waits out a pass). A hold only the owner's review
   clears (`isOwnerReviewHold`: its reason carries `OWNER_REVIEW_HOLD_HINT` — the
-  bar's question — or, for a held ChatGPT desk conversation, which raises no
-  inbox question, one of three words `chatGptHoldHint` picks: `CHATGPT_REVIEW_HOLD_HINT`
+  bar's question — or, for the president's held ChatGPT conversation (the only
+  ChatGPT seat that waits, below), which raises no inbox question, one of three
+  words `chatGptHoldHint` picks: `CHATGPT_REVIEW_HOLD_HINT`
   — Settings › 詳細設定 › ChatGPT › 中断した作業の確認 — only while that panel can
   list it (app sign-in, owner role, live ChatGPT connection to the account that
   started it, work mode off); otherwise `CHATGPT_SIGN_IN_HOLD_HINT` (those
   conditions), or `CHATGPT_UNREADABLE_HOLD_HINT` for a history that cannot be read
-  (no door promised); the standing names the same door) is skipped by the 15 s
+  (the inbox question since 2026-11-29, below); the standing names the same door) is skipped by the 15 s
   timer — each try ran the claude preflight and re-parsed transcripts up to
   32 MB — and retried on that re-notify (`retryBootResumes({ownerReview:true})`)
   or every `BOOT_OWNER_HOLD_RETRY_MS` (5 min), because it can also clear with no
@@ -979,7 +980,40 @@ with their own session; `drainSwarmRuntime`'s whole-app asserts are unchanged.
 - `OWNER_REVIEW_WHERE` names the question inbox by the bar's own label
   (「あなたへの質問」). At boot `savedSwarmRuntimeHold` is per conversation the same way
   and raises the questions; `adoptResumeCandidates` never `--resume`s a held or
-  natively unfinished worker conversation (card → `blocked`, question).
+  natively unfinished worker conversation (card → `blocked`, question). It asks
+  `heldConversation` BEFORE the transcript proof: a held history fails the proof too,
+  and a declined proof hands the card to crash reclaim — a fresh worker redoing the
+  unknown work before the owner answered.
+- **ChatGPT conversations follow the same scope** (2026-11-29). A ChatGPT runtime
+  records no receipts; what holds a ChatGPT conversation is its saved history
+  (`chatGptConversationRecovery` 'uncertain' = a call with no result, 'invalid' = not
+  readable under the connected account). Until then any such history held whichever
+  actor asked — one ChatGPT worker's stopped the whole engine. Now, as for Claude:
+  the worker's card is parked (`heldConversation`'s default asks
+  `chatGptHeldOperation` first), the commander opens fresh (`launchNewDesk` catches
+  `ChatGptHeldConversationError` from `resolveSwarmSession`), and only the president's
+  own conversation waits (an unfinished call's door unchanged: the Settings panel words
+  above). Each gets one question keyed `hold:chatgpt-…`; `answerHeldOperation` writes
+  the owner's review on the history's unfinished calls when this account can
+  (best-effort — a history it cannot write is never resumed anyway), then unparks the
+  card or drops the pointer of the desk that names that conversation (president
+  included: it has no review marker to open fresh from).
+- **A ChatGPT history nothing can read** (`chatGptHistoryAccount` 'unreadable' —
+  damaged or not in the saved format) had no way out for the president: the boot
+  hold, the launch and the 「新しい会話」 button all refused it, and the words promised
+  no door. Owner decision 2026-11-29: the same inbox question as any held
+  conversation. The question says the record is damaged and kept, not that an
+  operation started (`HeldOperation.unreadable`). Answered, the president's pointer
+  goes and its next open is a new conversation (no note carried over, unlike the
+  Claude president's review marker); the boot hold, the owner-opened launch
+  (`launchNewSupplyDesk`) and the boot check all raise it; the button
+  (`controlPresidentConversation`) opens fresh without an answer and withdraws the
+  question. The damaged file is never deleted. `listChatGptUncertainActions` skips
+  such a file instead of throwing — one used to empty the whole Settings recovery list. While ChatGPT is signed out every history reads 'invalid'
+  and nothing is known about any of them, so the boot check asks nothing then (the
+  preflight / launch already says to connect). Not covered: a ChatGPT worker that
+  dies mid-call while the engine runs (no receipt, so `refreshSavedWorkHold` does not
+  see it — only the boot path reads the history).
 
 **The engine no longer makes such operations itself.** Its quota stop used to cut a
 worker off in the middle of a running command (JobSearch, 2026-11-23 16:29: a test run
@@ -1056,6 +1090,8 @@ Guards: `swarmSavedWorkHold.test.ts`, `runtimeActionReceipts.test.ts` ("a usage 
 while a command is still running…", "an unknown result holds only the conversation that
 issued it"), `swarmEscalations.test.ts` ("a held operation is one question…"),
 `swarmManagerContextCap.test.ts` ("a held commander conversation opens fresh…"),
+`swarmRuntimeTransition.chatgptHold.test.ts` ("a held ChatGPT worker or commander
+conversation holds only itself"),
 `swarmOrchestrator.resumeEngines.test.ts` (R-B3 / R-B5 blocks), `swarmOrchestrator.test.ts`
 ("the failed wake and the give-up say WHY…") — each measured red against the pre-fix code.
 

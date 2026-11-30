@@ -75,10 +75,12 @@ export const chatGptConversationFile = (id: string, storeDir?: string): string =
   if (!validId(id)) throw new Error('Invalid ChatGPT conversation id')
   return join(storeDir ?? join(openGroundHome(), 'chatgpt', 'conversations'), `${id}.json`)
 }
-const unresolvedTool = (items: Item[]): boolean => {
+/** The tool calls a history started with no recorded result. */
+const unfinishedCalls = (items: Item[]): { callId: string; tool: string }[] => {
   const returned = new Set(items.filter((item) => item.type === 'function_call_output').map((item) => item.call_id))
-  return items.some((item) => item.type === 'function_call' && !returned.has(item.call_id))
+  return items.filter((item) => item.type === 'function_call' && !returned.has(item.call_id)).map((item) => ({ callId: item.call_id as string, tool: item.name as string }))
 }
+const unresolvedTool = (items: Item[]): boolean => unfinishedCalls(items).length > 0
 const validHistoryItem = (item: Item): boolean => {
   if (item.role === 'user' && typeof item.content === 'string') return true
   if (item.type === 'reasoning') return typeof item.encrypted_content === 'string' || Array.isArray(item.summary)
@@ -130,6 +132,12 @@ export const chatGptConversationRecovery = async (id: string): Promise<'missing'
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
     return error instanceof ChatGptUncertainActionError ? 'uncertain' : 'invalid'
   }
+}
+/** The calls a saved history started with no recorded result, under any account —
+ *  for a hold's words and the owner's answer only (savedWorkHold.ts), never a resume
+ *  decision. A history that cannot be read names none. Local reads only. */
+export const chatGptUnfinishedCalls = async (id: string): Promise<{ callId: string; tool: string }[]> => {
+  try { return unfinishedCalls((await readHistory(chatGptConversationFile(id), MAX_HISTORY_BYTES, true)).input) } catch { return [] }
 }
 /** Whose saved history this is — for a hold's words only (review R3-ui S1), never a
  *  resume decision: chatGptConversationRecovery stays the one gate. Local reads only. */
@@ -185,10 +193,11 @@ export const listChatGptUncertainActions = async (): Promise<{ conversationId: s
   for (const name of names) {
     const id = name.endsWith('.json') ? name.slice(0, -5) : ''
     if (!validId(id)) continue
-    const saved = await readHistory(chatGptConversationFile(id), MAX_HISTORY_BYTES, true)
-    if (saved.accountKey !== account) continue
-    const returned = new Set(saved.input.filter((item) => item.type === 'function_call_output').map((item) => item.call_id))
-    for (const item of saved.input) if (item.type === 'function_call' && !returned.has(item.call_id)) issues.push({ conversationId: id, callId: item.call_id as string, tool: item.name as string })
+    // A history that cannot be read has nothing to review here; it used to throw and
+    // empty the whole panel. Its door is the owner's inbox question (savedWorkHold.ts).
+    const saved = await readHistory(chatGptConversationFile(id), MAX_HISTORY_BYTES, true).catch(() => null)
+    if (saved?.accountKey !== account) continue
+    for (const call of unfinishedCalls(saved.input)) issues.push({ conversationId: id, ...call })
   }
   return issues
 }

@@ -797,10 +797,16 @@
   `/api/swarm/escalations/answer`; a refusal with `code:'hold'` is the owner's sentence, and
   its `reason` (`HoldRefusal`: format / onlyA / failed / signIn / running / closed) is what a
   seat branches on — never the sentence). A
-  held ChatGPT desk conversation raises no question: its door is Settings
+  held ChatGPT history (no receipts — `chatGptHeldOperation`, keyed `hold:chatgpt-…`) has
+  the same scope since 2026-11-29: worker card parked, commander fresh
+  (`ChatGptHeldConversationError`), only the president waits. The president's unfinished
+  ChatGPT call raises no question: its door is Settings
   (`CHATGPT_REVIEW_HOLD_HINT`) only while that panel can list it — otherwise
-  `chatGptHoldHint` names the conditions or, for an unreadable history, no door. Tests:
+  `chatGptHoldHint` names the conditions; an unreadable history gets the inbox question
+  (`HeldOperation.unreadable`; answered = new president conversation, owner 2026-11-29). Tests:
   `swarmSavedWorkHold.test.ts`, `swarmEscalations.test.ts`, `sdkQuotaPause.test.ts`,
+  `swarmRuntimeTransition.chatgptHold.test.ts`, `swarmManagerContextCap.test.ts`,
+  `swarmPresidentControl.test.ts`, `swarmSupplySingleton.test.ts`,
   `HoldQuestionDialog.test.tsx`, `SwarmModule.header.test.tsx`. Canon:
   docs/commander/01 §7.4e, 04 §3.4.1–3.4.2 / §3.8. Trap: the hold is the launch guard's own
   question (`listUncertainRuntimeActions(cwd, false, anyOwner, sessionId)`) — every launch and

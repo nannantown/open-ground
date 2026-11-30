@@ -603,6 +603,8 @@ export type BootResumeActor = 'supply' | 'manager' | 'engine'
  *     FRESH conversation told what stopped (swarmManager.launchNewDesk).
  *   • engine — never held by a worker's: the engine parks that worker's card and
  *     never resumes it (refreshSavedWorkHold, adoptResumeCandidates).
+ * The same for a ChatGPT history the launch refuses (since 2026-11-29): only the
+ * president's own waits; a worker's or the commander's gets its question here.
  * A receipt that names no conversation still holds every actor (unattributable).
  * Every held operation found here gets its ONE question in the owner's inbox
  * (R-B4), also for a user without the owner role (R-B5: the native review marker
@@ -612,7 +614,7 @@ export type BootResumeActor = 'supply' | 'manager' | 'engine'
 export const savedSwarmRuntimeHold = async (projectPath: string, actor: BootResumeActor): Promise<string | null> => {
   try {
     const { listUncertainRuntimeActions, receiptSession } = await import('./runtimeActionReceipts')
-    const { chatGptHoldHint, askAboutHeldOperation, nativeHeldOperation, savedWorkHolds } = await import('./savedWorkHold')
+    const { chatGptHoldHint, askAboutHeldOperation, chatGptHeldOperation, nativeHeldOperation, savedWorkHolds } = await import('./savedWorkHold')
     const settings = await getSettings()
     const provider = settings.swarmProvider ?? 'claude'
     const intent = await readEngineIntent(projectPath)
@@ -656,13 +658,34 @@ export const savedSwarmRuntimeHold = async (projectPath: string, actor: BootResu
     for (const [id, cwd] of Array.from(ids)) {
       if (id.startsWith('chatgpt-')) {
         const recovery = await chatGptConversationRecovery(id)
-        // No inbox question exists for it (not a receipt): Settings' ChatGPT recovery panel is its door (review R2 S-4)
-        // — only while that panel can list it; otherwise the words name what does clear it (R3-ui S1, R4 S2).
+        if ((recovery === 'uncertain' || recovery === 'invalid') && actor !== 'supply') {
+          // R-B3 for ChatGPT too (2026-11-29): a held worker or commander conversation
+          // holds only itself. The engine parks that worker's card and never resumes it
+          // (adoptResumeCandidates); the commander opens fresh (launchNewDesk). Each gets
+          // its ONE question (R-B4) — not while ChatGPT is signed out: then every history
+          // reads 'invalid', nothing is known about any of them, and the preflight or the
+          // launch already says to connect.
+          if (await chatGptHistoryAccount(id) !== 'signed-out') {
+            const seat = actor === 'engine' ? { role: 'worker' as const, ...(cards.get(id) ? { taskId: cards.get(id) } : {}) } : { role: actor }
+            const op = await chatGptHeldOperation(id, seat)
+            if (op) await askAboutHeldOperation(projectPath, op).catch(() => {})
+          }
+          continue
+        }
+        // The president's own conversation waits. An unfinished call's door is Settings'
+        // ChatGPT recovery panel (review R2 S-4) — only while that panel can list it;
+        // otherwise the words name what does clear it (R3-ui S1, R4 S2).
         if (recovery === 'uncertain' || recovery === 'invalid') {
           // The panel's own conditions, read only when they can change the words and cheapest
           // first: runtimeOwnerKey already requires the owner role; the connection read may
           // ask ChatGPT (cached 60 s), so it runs last (review R5 NIT 1-2).
           const account = await chatGptHistoryAccount(id)
+          // A history nothing can read: its door is the inbox question (owner decision
+          // 2026-11-29); answered, the president's pointer goes and it opens fresh.
+          if (account === 'unreadable') {
+            const op = await chatGptHeldOperation(id, { role: 'supply' })
+            if (op) await askAboutHeldOperation(projectPath, op).catch(() => {})
+          }
           const panelShows = account === 'this' && recovery === 'uncertain' && !settings.lockdownMode
             && await runtimeOwnerKey().then(Boolean, () => false)
             && await import('./chatgptAuth').then(async (m) => (await m.getChatGptConnection()).state === 'connected').catch(() => false)
@@ -767,10 +790,14 @@ export const controlPresidentConversation = async (projectPath: string, operatio
     const admission = await nativePresidentRecoveryAdmission(projectPath, ownerKey)
     const selected = (await getSettings()).swarmProvider ?? 'claude'
     const previous = (await readSwarmSessions(projectPath)).chatgpt?.supply
+    let unreadable = false
     if (selected === 'chatgpt' && previous) {
       if (listSdkSessions().some(session => !session.reaped && session.agentSessionId === previous.sessionId)) throw new Error('The previous president has not released its conversation.')
       const state = await chatGptConversationRecovery(previous.sessionId)
-      if (state === 'uncertain' || state === 'invalid') throw new Error('Review the saved ChatGPT conversation’s actual work before starting another conversation.')
+      // A history nothing can read has nothing to review: the owner's button opens a new
+      // conversation and keeps the damaged one on disk (owner decision 2026-11-29).
+      unreadable = (state === 'uncertain' || state === 'invalid') && await chatGptHistoryAccount(previous.sessionId) === 'unreadable'
+      if ((state === 'uncertain' || state === 'invalid') && !unreadable) throw new Error('Review the saved ChatGPT conversation’s actual work before starting another conversation.')
     }
     const repository = admission ? await inspectRepository(projectPath) : undefined
     const recoveryInstructions = admission ? [
@@ -785,6 +812,8 @@ export const controlPresidentConversation = async (projectPath: string, operatio
     await assertCurrent()
     await spawnSwarmSupply({ projectPath, fresh: true, cause: 'owner', ...(admission ? { nativeRecovery: admission, recoveryInstructions } : {}),
       beforeLaunch: async () => { await assertCurrent(); if (admission) await validateNativePresidentRecoveryAdmission(projectPath, admission) } })
+    // Its inbox question is moot now: the president already opened anew.
+    if (unreadable && previous) await import('./savedWorkHold').then((m) => m.withdrawHoldQuestion(projectPath, previous.sessionId)).catch(() => {})
     return
   }
   if (operation.action === 'stop-turn') {
